@@ -79,6 +79,9 @@ def save_batch_config(
         "inputs": safe_inputs,
         "request": safe_request,
     }
+    portable = _portable_layout(Path(record), safe_inputs, safe_request)
+    if portable is not None:
+        payload["portable"] = portable
     _atomic_json(target, payload)
     return target
 
@@ -101,6 +104,10 @@ def load_batch_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("批次配置缺少 request、inputs 或 record_path。")
     if any(not isinstance(item, str) or not item for item in inputs):
         raise ValueError("批次配置的输入路径无效。")
+    _rebase_moved_config(data, source)
+    request = data["request"]
+    inputs = data["inputs"]
+    record_path = data["record_path"]
     request_inputs = request.get("inputs")
     if not isinstance(request_inputs, list) or _same_paths(inputs, request_inputs) is False:
         raise ValueError("批次配置的 inputs 与 request.inputs 不一致。")
@@ -123,6 +130,99 @@ def find_config_for_record(record_path: str | Path) -> Path | None:
     if _norm(str(data.get("record_path") or "")) != _norm(str(Path(record_path).expanduser().resolve(strict=False))):
         return None
     return candidate
+
+
+def _portable_layout(record: Path, inputs: list[str], request: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Relative paths from the common parent of the record, inputs, and output.
+
+    A later load uses these when the config file itself has moved. The stored
+    absolute paths stay in the payload for a resume at the original location.
+    """
+    output_value = request.get("output_dir") or record.parent
+    output_dir = Path(str(output_value)).expanduser().resolve(strict=False)
+    resolved_inputs = [str(Path(item).expanduser().resolve(strict=False)) for item in inputs]
+    request_inputs = request.get("inputs") if isinstance(request.get("inputs"), list) else []
+    resolved_request = [str(Path(item).expanduser().resolve(strict=False)) for item in request_inputs]
+    override_sources: list[str] = []
+    for item in request.get("task_overrides") or []:
+        if isinstance(item, Mapping) and item.get("source"):
+            override_sources.append(str(Path(str(item["source"])).expanduser().resolve(strict=False)))
+    points = [Path(record), output_dir, *[Path(item) for item in resolved_inputs], *[Path(item) for item in override_sources]]
+    try:
+        anchor = Path(os.path.commonpath([str(point) for point in points]))
+    except ValueError:
+        return None
+
+    def relative(path: Path) -> str:
+        return Path(os.path.relpath(path, anchor)).as_posix()
+
+    return {
+        "record_path": relative(Path(record)),
+        "output_dir": relative(output_dir),
+        "inputs": [relative(Path(item)) for item in resolved_inputs],
+        "request_inputs": [relative(Path(item)) for item in resolved_request],
+        "override_sources": [relative(Path(item)) for item in override_sources],
+    }
+
+
+def _rebase_moved_config(data: dict[str, Any], config_path: Path) -> None:
+    """Point a copied config at the tree that now contains the config file."""
+    portable = data.get("portable")
+    if not isinstance(portable, dict):
+        return
+    record_rel = portable.get("record_path")
+    if not isinstance(record_rel, str) or not _relative_parts(record_rel):
+        return
+    stored_record = Path(str(data.get("record_path") or "")).expanduser().resolve(strict=False)
+    config_dir = Path(config_path).expanduser().resolve(strict=False).parent
+    if config_dir == stored_record.parent:
+        return
+    anchor = config_dir
+    parent = Path(record_rel).parent
+    if parent.parts and str(parent) != ".":
+        for part in parent.parts:
+            if part in {"", ".", ".."}:
+                return
+            anchor = anchor.parent
+    request = data.get("request")
+    if not isinstance(request, dict):
+        return
+    try:
+        record_path = _join_relative(anchor, record_rel)
+        inputs = [_join_relative(anchor, item) for item in portable.get("inputs") or []]
+        request_inputs = [_join_relative(anchor, item) for item in portable.get("request_inputs") or []]
+        output_dir = _join_relative(anchor, str(portable.get("output_dir") or "."))
+        overrides = portable.get("override_sources")
+        items = request.get("task_overrides")
+        rewritten = None
+        if isinstance(overrides, list) and isinstance(items, list) and len(overrides) == len(items):
+            rewritten = []
+            for item, rel in zip(items, overrides):
+                if not isinstance(item, dict):
+                    return
+                copied = dict(item)
+                copied["source"] = _join_relative(anchor, str(rel))
+                rewritten.append(copied)
+    except ValueError:
+        return
+    data["record_path"] = record_path
+    data["inputs"] = inputs
+    request["record_path"] = record_path
+    request["inputs"] = request_inputs
+    request["output_dir"] = output_dir
+    if rewritten is not None:
+        request["task_overrides"] = rewritten
+
+
+def _relative_parts(value: str) -> bool:
+    path = Path(value)
+    return bool(value) and not path.is_absolute() and ".." not in path.parts
+
+
+def _join_relative(anchor: Path, value: str) -> str:
+    if not _relative_parts(value):
+        raise ValueError("批次配置里的相对路径无效。")
+    return str((anchor / Path(value)).resolve(strict=False))
 
 
 def _same_paths(left: list[Any], right: list[Any]) -> bool:

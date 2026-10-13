@@ -352,6 +352,8 @@ def _execute_per_file(
             state["origin_stops"] += int(getattr(session, "stops", 0)) - before
             session = None
 
+    for task in tasks:
+        _remember_recorded_target(record, task, output_dir)
     try:
         for index, task in enumerate(tasks):
             if _cancelled(cancel_event):
@@ -364,7 +366,7 @@ def _execute_per_file(
                 _finish_task(
                     record, record_path, results, state, task, index, len(tasks), progress, warnings,
                     status="skipped",
-                    output=_stored_output(record, task["task_id"]),
+                    output=_skip_output(record, task),
                     pdfs=_stored_pdfs(record, task["task_id"]),
                     pdf_status=_stored_pdf_status(record, task["task_id"], job["pdf"]),
                 )
@@ -445,8 +447,7 @@ def _run_one(job, task, resident: _Resident, state, session, session_factory, si
             return _failed(cached[1], session, since_start)
         else:
             _kind, tables, source_hash, cached_options = cached
-            current_hash = _sha256_file(Path(task["source"]))
-            if current_hash != source_hash or cached_options != task["read_options"]:
+            if cached_options != task["read_options"]:
                 del tables
                 tables, source_hash = _load_tables(Path(task["source"]), task["read_options"])
         assert tables is not None
@@ -732,14 +733,20 @@ def _apply_unified_plot(plan: dict[str, Any], plot_config: Mapping[str, Any]) ->
 
 def _discover_tasks(job: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     paths, notes = _input_paths(job)
+    anchor = _batch_anchor(job["inputs"], Path(job["output_dir"]))
     tasks = []
     for path in paths:
         override = _override_for(path, job["task_overrides"])
         read_options = _merge_options(job["read_options"], override.get("read_options"))
         plot = _merge_plot(job["plot"], override.get("plot"))
-        output = stable_output_path(path, Path(job["output_dir"]), _FORMAT_SUFFIX[job["format"]])
+        source_key = _source_key(path, anchor)
+        output = stable_output_path(
+            path, Path(job["output_dir"]), _FORMAT_SUFFIX[job["format"]], identity=source_key,
+        )
         tasks.append({
-            "task_id": task_id_for(path),
+            "task_id": _portable_task_id(source_key),
+            "legacy_task_id": task_id_for(path),
+            "source_key": source_key,
             "source": str(path),
             "output": str(output),
             "read_options": read_options,
@@ -806,20 +813,64 @@ def _exclusion_reason(
     return None
 
 
-def stable_output_path(source: Path, output_dir: Path, suffix: str) -> Path:
-    """Stable file name from the source stem plus a hash of its full path.
+def stable_output_path(
+    source: Path, output_dir: Path, suffix: str, *, identity: str | None = None,
+) -> Path:
+    """Stable file name from the source stem plus a hash of its batch identity.
 
-    The hash keeps Chinese names readable, cuts very long stems, and separates
-    identical file names that live in different directories. It does not depend
-    on discovery order.
+    ``identity`` is the source path relative to the batch anchor. The same
+    relative layout keeps the same file name after the tree moves. Without it,
+    the hash uses the absolute path so an older record still points at the file
+    written on this machine. Identical file names in different directories stay
+    distinct. The name does not depend on discovery order.
     """
     stem = _INVALID_CHARS.sub("_", source.stem).strip(" .") or "input"
-    ident = hashlib.sha256(os.path.normcase(str(source.resolve())).encode("utf-8")).hexdigest()[:12]
+    if identity is None:
+        token = os.path.normcase(str(Path(source).expanduser().resolve(strict=False)))
+    else:
+        token = identity
+    ident = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
     return Path(output_dir) / f"{stem[:160]}__{ident}{suffix}"
 
 
 def task_id_for(path: Path) -> str:
+    """Legacy task id from the absolute source path.
+
+    New batches record :func:`_portable_task_id` instead. This remains the id
+    an older record used, so a resume at the original absolute path still finds
+    that entry.
+    """
     return hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()[:16]
+
+
+def _portable_task_id(source_key: str) -> str:
+    return hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:16]
+
+
+def _batch_anchor(inputs: list[str], output_dir: Path) -> Path | None:
+    """Common parent of the requested inputs and the output directory.
+
+    Drive letters and user-profile prefixes stay outside the match key. Inputs
+    on different drives have no shared parent and fall back to absolute paths.
+    """
+    points = [Path(item).expanduser().resolve(strict=False) for item in inputs]
+    points.append(Path(output_dir).expanduser().resolve(strict=False))
+    try:
+        return Path(os.path.commonpath([str(point) for point in points]))
+    except ValueError:
+        return None
+
+
+def _source_key(path: Path, anchor: Path | None) -> str:
+    resolved = path.resolve()
+    if anchor is not None:
+        try:
+            relative = resolved.relative_to(anchor.resolve())
+        except ValueError:
+            relative = None
+        if relative is not None and relative.parts:
+            return os.path.normcase(relative.as_posix())
+    return "abs:" + os.path.normcase(str(resolved))
 
 
 def _pdf_target(opju: Path, index: int, table_name: str) -> Path:
@@ -897,19 +948,111 @@ def _load_tables(path: Path, options: Mapping[str, Any]) -> tuple[list[DataTable
     tables = read_tables(path, **dict(options))
     if not tables:
         raise DataImportError(f"Reader returned no tables for {path}")
-    digest = _sha256_file(path)
+    digest = str(tables[0].source_hash).lower()
     for table in tables:
         if str(table.source_hash).lower() != digest:
-            raise DataImportError(f"Reader hash did not match the file bytes: {path}")
+            raise DataImportError(f"Tables disagree about the source hash: {path}")
     return list(tables), digest
+
+
+def _same_path(left: str | Path | None, right: str | Path | None) -> bool:
+    if not left or not right:
+        return False
+    return os.path.normcase(str(Path(left).expanduser().resolve(strict=False))) == os.path.normcase(
+        str(Path(right).expanduser().resolve(strict=False))
+    )
+
+
+def _stored_names_this_source(task: Mapping[str, Any], stored: Mapping[str, Any]) -> bool:
+    task_key = task.get("source_key")
+    stored_key = stored.get("source_key")
+    if task_key and stored_key:
+        return task_key == stored_key
+    return bool(stored.get("source") and task.get("source") and _same_path(stored.get("source"), task.get("source")))
+
+
+def _lookup_stored(record: Mapping[str, Any], task: Mapping[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    tasks = record.get("tasks") or {}
+    if not isinstance(tasks, dict):
+        return None, None
+    portable = task.get("task_id")
+    found = tasks.get(portable)
+    if isinstance(found, dict) and _stored_names_this_source(task, found):
+        return str(portable), found
+    legacy = task.get("legacy_task_id")
+    found = tasks.get(legacy) if legacy else None
+    if isinstance(found, dict) and _stored_names_this_source(task, found):
+        return str(legacy), found
+    key = task.get("source_key")
+    if key:
+        matches = [
+            (str(task_id), item)
+            for task_id, item in tasks.items()
+            if isinstance(item, dict) and item.get("source_key") == key
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return None, None
+
+
+def _resolve_recorded_output(task: Mapping[str, Any], stored: Mapping[str, Any], output_dir: Path) -> Path | None:
+    info = stored.get("output") if isinstance(stored.get("output"), dict) else {}
+    stored_path = Path(str((info or {}).get("path") or ""))
+    if not stored_path.name:
+        return None
+    current = Path(str(task.get("output") or ""))
+    key_match = bool(task.get("source_key")) and task.get("source_key") == stored.get("source_key")
+    if key_match and current.name == stored_path.name and current.is_file() and _same_path(current.parent, output_dir):
+        return current
+    relocated = Path(output_dir) / stored_path.name
+    if key_match and relocated.is_file():
+        return relocated
+    if stored.get("source") and task.get("source") and _same_path(stored.get("source"), task.get("source")) and stored_path.is_file():
+        return stored_path
+    return None
+
+
+def _remember_recorded_target(record: Mapping[str, Any], task: dict[str, Any], output_dir: Path) -> None:
+    stored_id, stored = _lookup_stored(record, task)
+    if stored_id is None or stored is None:
+        return
+    task["task_id"] = stored_id
+    bound = _resolve_recorded_output(task, stored, output_dir)
+    if bound is not None:
+        task["output"] = str(bound)
+
+
+def _output_identity_ok(stored: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    info = stored.get("output") if isinstance(stored.get("output"), dict) else {}
+    stored_path = str((info or {}).get("path") or "")
+    current = str(task.get("output") or "")
+    if _same_path(stored_path, current):
+        return True
+    if not stored_path or not current or Path(stored_path).name != Path(current).name:
+        return False
+    return bool(task.get("source_key")) and task.get("source_key") == stored.get("source_key")
+
+
+def _skip_output(record: Mapping[str, Any], task: Mapping[str, Any]) -> dict[str, Any] | None:
+    stored = _stored_output(record, task["task_id"])
+    if not isinstance(stored, dict):
+        return None
+    reported = dict(stored)
+    reported["path"] = str(task.get("output") or reported.get("path") or "")
+    return reported
 
 
 def _task_decision(record: Mapping[str, Any], task: Mapping[str, Any], job: Mapping[str, Any]) -> dict[str, Any]:
     """Choose skip, recover, block, or a full run for one recorded task."""
-    stored = (record.get("tasks") or {}).get(task["task_id"])
+    stored_id, stored = _lookup_stored(record, task)
     run = {"kind": "run", "reason": "no record", "keep_pdfs": [], "export": [], "stored": None}
     if not isinstance(stored, dict):
         return run
+    if stored_id:
+        task["task_id"] = stored_id
+    bound = _resolve_recorded_output(task, stored, Path(job["output_dir"]))
+    if bound is not None:
+        task["output"] = str(bound)
     if stored.get("status") != "succeeded":
         return {**run, "reason": f"recorded status is {stored.get('status')}", "stored": stored}
     source = Path(task["source"])
@@ -927,16 +1070,20 @@ def _task_decision(record: Mapping[str, Any], task: Mapping[str, Any], job: Mapp
         return {**run, "reason": "plot config changed", "stored": stored}
     if stored.get("format") != job["format"] or bool(stored.get("pdf")) != bool(job["pdf"]):
         return {**run, "reason": "output format or pdf setting changed", "stored": stored}
-    fingerprint = _fingerprint(current_hash, task["read_options"], task["plot"], job["format"], job["pdf"], task["output"])
-    if stored.get("fingerprint") != fingerprint:
+    stored_output = stored.get("output") if isinstance(stored.get("output"), dict) else {}
+    stored_path = str((stored_output or {}).get("path") or "")
+    fingerprints = {
+        _fingerprint(current_hash, task["read_options"], task["plot"], job["format"], job["pdf"], item)
+        for item in (str(task["output"]), stored_path) if item
+    }
+    if stored.get("fingerprint") not in fingerprints:
         return {**run, "reason": "task fingerprint changed", "stored": stored}
-    output = stored.get("output") or {}
-    if str(output.get("path") or "") != str(task["output"]):
+    if not _output_identity_ok(stored, task):
         return {**run, "reason": "output path changed", "stored": stored}
-    target = Path(str(output.get("path") or ""))
+    target = Path(str(task["output"]))
     if not target.is_file() or target.stat().st_size <= 0:
         return {**run, "reason": "output missing or empty", "stored": stored}
-    if _sha256_file(target) != output.get("sha256"):
+    if _sha256_file(target) != (stored_output or {}).get("sha256"):
         return {**run, "reason": "output bytes changed", "stored": stored}
     if not job["pdf"] or stored.get("pdf_status") == "not_applicable":
         return {"kind": "skip", "reason": "", "keep_pdfs": [], "export": [], "stored": stored}
@@ -1426,6 +1573,7 @@ def _finish_task(
         record.setdefault("tasks", {})[task["task_id"]] = {
             "task_id": task["task_id"],
             "source": task.get("source"),
+            "source_key": task.get("source_key"),
             "status": status,
             "error": error,
             "output": output,
@@ -1435,6 +1583,7 @@ def _finish_task(
         record.setdefault("tasks", {})[task["task_id"]] = {
             "task_id": task["task_id"],
             "source": task.get("source"),
+            "source_key": task.get("source_key"),
             "sources": entry["sources"],
             "status": "succeeded",
             "source_sha256": source_sha256,

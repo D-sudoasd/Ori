@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from openpyxl import Workbook, load_workbook
 
 from origin_bridge import exporter
 from origin_bridge.batch import (
+    _fingerprint,
     build_batch_request,
     execute_batch,
     load_batch_record,
@@ -28,6 +30,9 @@ from origin_bridge.batch import (
     stable_output_path,
     task_id_for,
 )
+from origin_bridge.batch_config import config_path_for, load_batch_config, save_batch_config
+from origin_bridge import readers
+from origin_bridge.session import origin_pids
 from origin_bridge.exporter import origin_export_lock
 from origin_bridge.models import DataColumn, DataImportError, DataTable, PlannedTable, PlotSpec, PreparedImport
 from origin_bridge.planning import create_plan, prepare_plan
@@ -812,6 +817,264 @@ class BatchCoreTests(unittest.TestCase):
             dest.unlink()
         with self.assertRaisesRegex(DataImportError, "identity changed"):
             _save_graph_pdf(Graph("identity"), dest, planned)
+
+
+class PortableBatchTests(unittest.TestCase):
+    """Resume follows the copied tree, and a fresh XLSX reads each source twice."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ori_batch_move_")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    def write_csv(self, path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def export(self, inputs, output, **kwargs):
+        request = build_batch_request(list(inputs), output, **kwargs)
+        return execute_batch(request, resume=kwargs.get("resume"))
+
+    def test_copied_tree_resumes_without_a_second_output(self):
+        tree = self.root / "tree"
+        left = self.write_csv(tree / "inputs" / "left" / "same.csv", "x,y\n0,11\n1,21\n")
+        right = self.write_csv(tree / "inputs" / "right" / "same.csv", "x,y\n0,31\n1,41\n")
+        empty = tree / "inputs" / "bad" / "empty.csv"
+        empty.parent.mkdir(parents=True, exist_ok=True)
+        empty.write_bytes(b"")
+        output = tree / "out"
+        first = self.export(
+            [tree / "inputs"], output, format="xlsx", plot={"kind": "none"}, prefetch=1,
+        )
+        self.assertEqual(first["origin"]["starts"], 0, first)
+        by_name = {str(Path(item["source"]).resolve()): item for item in first["tasks"]}
+        same_statuses = {item["status"] for item in first["tasks"] if Path(item["source"]).name == "same.csv"}
+        self.assertEqual(same_statuses, {"succeeded"}, first)
+        self.assertEqual(by_name[str(empty.resolve())]["status"], "failed", first)
+        same_tasks = [item for item in first["tasks"] if Path(item["source"]).parent.name in {"left", "right"}]
+        self.assertEqual(len(same_tasks), 2)
+        self.assertEqual(len({Path(item["output"]["path"]).name for item in same_tasks}), 2)
+
+        original_hashes = {Path(item["output"]["path"]): self.digest(Path(item["output"]["path"])) for item in same_tasks}
+        request = build_batch_request(
+            [tree / "inputs"], output, format="xlsx", plot={"kind": "none"}, prefetch=1,
+            record_path=first["record_path"],
+        )
+        save_batch_config(
+            config_path_for(first["record_path"]),
+            name="可搬走的批次",
+            record_path=first["record_path"],
+            inputs=request["inputs"],
+            request=request,
+        )
+        stayed = self.export(
+            [tree / "inputs"], output, format="xlsx", plot={"kind": "none"}, prefetch=1, resume=True,
+        )
+        stayed_by_source = {Path(item["source"]): item["status"] for item in stayed["tasks"]}
+        self.assertEqual(stayed_by_source[left.resolve()], "skipped", stayed)
+        self.assertEqual(stayed_by_source[right.resolve()], "skipped", stayed)
+        self.assertEqual(stayed_by_source[empty.resolve()], "failed", stayed)
+        for path, digest in original_hashes.items():
+            self.assertEqual(self.digest(path), digest)
+
+        failed_id = by_name[str(empty.resolve())]["task_id"]
+        retry_batch_tasks(first["record_path"], task_ids=[failed_id])
+        self.assertNotIn(failed_id, load_batch_record(first["record_path"])["tasks"])
+        empty.write_text("x,y\n0,51\n", encoding="utf-8")
+        retried = self.export(
+            [tree / "inputs"], output, format="xlsx", plot={"kind": "none"}, prefetch=1, resume=True,
+        )
+        retried_by_source = {Path(item["source"]): item for item in retried["tasks"]}
+        self.assertEqual(retried_by_source[empty.resolve()]["status"], "succeeded", retried)
+        self.assertEqual(retried_by_source[left.resolve()]["status"], "skipped")
+        self.assertEqual(retried_by_source[right.resolve()]["status"], "skipped")
+        self.assertEqual(retried["origin"]["starts"], 0)
+
+        copied = self.root / "elsewhere" / "tree"
+        copied.parent.mkdir(parents=True)
+        shutil.copytree(tree, copied)
+        copied_output = copied / "out"
+        before_names = sorted(path.name for path in copied_output.glob("*.xlsx"))
+        before_hashes = {path.name: self.digest(path) for path in copied_output.glob("*.xlsx")}
+        self.assertGreaterEqual(len(before_names), 3)
+        loaded = load_batch_config(config_path_for(copied_output / "batch-record.json"))
+        moved_request = loaded["request"]
+        self.assertEqual(Path(moved_request["output_dir"]).resolve(), copied_output.resolve())
+        self.assertEqual(Path(moved_request["record_path"]).resolve(), (copied_output / "batch-record.json").resolve())
+        self.assertTrue(Path(moved_request["inputs"][0]).resolve().is_relative_to(copied.resolve()))
+        moved_request["resume"] = True
+        moved = execute_batch(moved_request)
+        self.assertTrue(moved["ok"], moved)
+        self.assertEqual(moved["counts"]["skipped"], len(before_names), moved)
+        self.assertEqual(moved["counts"]["succeeded"], 0)
+        self.assertEqual(sorted(path.name for path in copied_output.glob("*.xlsx")), before_names)
+        self.assertEqual({path.name: self.digest(path) for path in copied_output.glob("*.xlsx")}, before_hashes)
+        self.assertEqual(moved["origin"]["starts"], 0)
+        copied_same = [item for item in moved["tasks"] if Path(item["source"]).name == "same.csv"]
+        self.assertEqual(len(copied_same), 2)
+        self.assertEqual(len({Path(item["output"]["path"]).name for item in copied_same}), 2)
+
+        changed = copied / "inputs" / "left" / "same.csv"
+        raw = changed.read_bytes()
+        mutated = raw.replace(b"0,11", b"9,11")
+        self.assertEqual(len(mutated), len(raw))
+        self.assertNotEqual(mutated, raw)
+        stamp = changed.stat().st_mtime_ns
+        changed.write_bytes(mutated)
+        os.utime(changed, ns=(stamp, stamp))
+        self.assertEqual(changed.stat().st_size, len(raw))
+        self.assertEqual(changed.stat().st_mtime_ns, stamp)
+        drifted = execute_batch(moved_request)
+        drifted_by_source = {Path(item["source"]): item for item in drifted["tasks"]}
+        drifted_left = drifted_by_source[changed.resolve()]
+        self.assertNotEqual(drifted_left["status"], "skipped", drifted)
+        self.assertEqual(sorted(path.name for path in copied_output.glob("*.xlsx")), before_names)
+        self.assertEqual({path.name: self.digest(path) for path in copied_output.glob("*.xlsx")}, before_hashes)
+        unchanged = [item for item in drifted["tasks"] if Path(item["source"]).resolve() != changed.resolve()]
+        self.assertTrue(unchanged)
+        self.assertTrue(all(item["status"] == "skipped" for item in unchanged), drifted)
+
+    def test_legacy_absolute_record_still_skips_on_the_original_path(self):
+        source = self.write_csv(self.root / "legacy" / "sample.csv", "x,y\n0,7\n")
+        output = self.root / "legacy-out"
+        first = self.export([source.parent], output, format="xlsx", plot={"kind": "none"})
+        self.assertEqual(first["counts"]["succeeded"], 1, first)
+        written = Path(first["tasks"][0]["output"]["path"])
+        payload = written.read_bytes()
+        legacy_output = stable_output_path(source, output, ".xlsx")
+        self.assertNotEqual(legacy_output.name, written.name)
+        legacy_output.write_bytes(payload)
+        written.unlink()
+        record_path = Path(first["record_path"])
+        record = load_batch_record(record_path)
+        stored = next(iter(record["tasks"].values()))
+        legacy_id = task_id_for(source)
+        stored.pop("source_key", None)
+        stored["task_id"] = legacy_id
+        stored["output"] = dict(stored["output"])
+        stored["output"]["path"] = str(legacy_output.resolve())
+        stored["fingerprint"] = _fingerprint(
+            stored["source_sha256"], stored["read_options"], stored["plot"], "xlsx", False, str(legacy_output.resolve()),
+        )
+        record["tasks"] = {legacy_id: stored}
+        save_batch_record(record_path, record)
+        resumed = self.export([source.parent], output, format="xlsx", plot={"kind": "none"}, resume=True)
+        self.assertEqual(resumed["counts"]["skipped"], 1, resumed)
+        self.assertEqual(legacy_output.read_bytes(), payload)
+        self.assertFalse(written.exists())
+        self.assertEqual({path.resolve() for path in output.glob("*.xlsx")}, {legacy_output.resolve()})
+
+    def test_fresh_xlsx_reads_each_source_twice_and_matches_one_export(self):
+        curve = self.write_csv(
+            self.root / "curves" / "curve.csv",
+            "strain,stress (MPa),note\n0.01,100,ok\n0.02,,\n",
+        )
+        other = self.write_csv(self.root / "curves" / "other.csv", "x,y\n1,2\n")
+        output = self.root / "reads"
+        sources = {curve.resolve(), other.resolve()}
+        opens = {path: 0 for path in sources}
+        original_open = Path.open
+
+        def open_path(self, mode="r", *args, **kwargs):
+            key = Path(self).resolve()
+            if key in opens and "b" in str(mode) and str(mode).startswith("r"):
+                opens[key] += 1
+            return original_open(self, mode, *args, **kwargs)
+
+        before_pids = origin_pids()
+        with mock.patch.object(Path, "open", open_path), mock.patch.object(
+            readers, "read_tables", wraps=readers.read_tables,
+        ) as parsed:
+            first = self.export([curve.parent], output, format="xlsx", plot={"kind": "none"}, prefetch=1)
+        after_pids = origin_pids()
+        self.assertTrue(first["ok"], first)
+        self.assertEqual(first["origin"]["starts"], 0, first)
+        self.assertEqual(first["origin"]["stops"], 0, first)
+        self.assertEqual(before_pids, after_pids)
+        self.assertEqual(parsed.call_count, 2, parsed.call_args_list)
+        self.assertEqual(opens, {path: 2 for path in sources})
+        curve_task = next(item for item in first["tasks"] if Path(item["source"]).name == "curve.csv")
+        batch_book = Path(curve_task["output"]["path"])
+        single = output / "single.xlsx"
+        plan = create_plan([curve], single, format="xlsx", overwrite=True)
+        for entry in plan["tables"]:
+            entry["plot"]["kind"] = "none"
+            entry["plot"].update(x=None, y=[], y_error={})
+        single_receipt = exporter.execute_import(prepare_plan(plan))
+        batch_facts = workbook_facts(batch_book)
+        self.assertEqual(batch_facts, workbook_facts(Path(single_receipt["output"]["path"])))
+        values = [cell[0] for rows in batch_facts[0].values() for row in rows for cell in row]
+        self.assertIn(None, values)
+        self.assertNotIn("", values)
+        self.assertIn(("stress", "stress (MPa)", "number", "MPa", "1"), batch_facts[1])
+        self.assertEqual(batch_facts[2], ())
+
+        opens = {path: 0 for path in sources}
+        with mock.patch.object(Path, "open", open_path), mock.patch.object(
+            readers, "read_tables", wraps=readers.read_tables,
+        ) as parsed_again:
+            resumed = self.export([curve.parent], output, format="xlsx", plot={"kind": "none"}, prefetch=1, resume=True)
+        self.assertEqual(resumed["counts"]["skipped"], 2, resumed)
+        self.assertEqual(parsed_again.call_count, 0)
+        self.assertTrue(all(count < 2 for count in opens.values()), opens)
+        mcp_source = (ROOT / "origin_bridge" / "mcp_server.py").read_text(encoding="utf-8")
+        execute_source = mcp_source.split("def execute_import_plan", 1)[1].split("def main", 1)[0]
+        self.assertIn("type(confirm) is not bool or not confirm", execute_source)
+        self.assertIn("confirm=true", execute_source)
+
+    def test_source_changed_after_parse_does_not_succeed(self):
+        source = self.write_csv(self.root / "flip.csv", "strain,stress (MPa),note\n0.01,100,ok\n0.02,,\n")
+        output = self.root / "flip-out"
+        original_read = Path.read_bytes
+        flipped = {"done": False}
+
+        def read_bytes(self, *args, **kwargs):
+            data = original_read(self, *args, **kwargs)
+            if Path(self).resolve() == source.resolve() and not flipped["done"]:
+                flipped["done"] = True
+                mutated = data.replace(b"100", b"101", 1)
+                assert len(mutated) == len(data) and mutated != data
+                descriptor = os.open(self, os.O_WRONLY | os.O_TRUNC)
+                try:
+                    os.write(descriptor, mutated)
+                finally:
+                    os.close(descriptor)
+            return data
+
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            result = self.export([source], output, format="xlsx", plot={"kind": "none"}, prefetch=1)
+        self.assertTrue(flipped["done"])
+        self.assertNotEqual(result["tasks"][0]["status"], "succeeded", result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(list(output.glob("*.xlsx")), [])
+        self.assertIn("Source changed", result["tasks"][0]["error"]["message"])
+
+    def digest(self, path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def workbook_facts(path: Path):
+    book = load_workbook(path, data_only=False)
+    try:
+        tables = {}
+        charts = []
+        for sheet in book.worksheets:
+            charts.extend(getattr(sheet, "_charts", ()))
+            if sheet.title == "Provenance":
+                continue
+            tables[sheet.title] = [
+                [(cell.value, cell.data_type, cell.number_format) for cell in row]
+                for row in sheet.iter_rows()
+            ]
+        columns = []
+        provenance = book["Provenance"]
+        for row in provenance.iter_rows(values_only=True):
+            if row[0] == "column":
+                columns.append((row[7], row[8], row[9], row[10], row[11]))
+        return tables, columns, tuple(charts)
+    finally:
+        book.close()
 
 
 def converted_for(prepared: PreparedImport):
