@@ -32,7 +32,6 @@ from origin_bridge.batch import (
 )
 from origin_bridge.batch_config import config_path_for, load_batch_config, save_batch_config
 from origin_bridge import readers
-from origin_bridge.session import origin_pids
 from origin_bridge.exporter import origin_export_lock
 from origin_bridge.models import DataColumn, DataImportError, DataTable, PlannedTable, PlotSpec, PreparedImport
 from origin_bridge.planning import create_plan, prepare_plan
@@ -226,7 +225,7 @@ class BatchCoreTests(unittest.TestCase):
         self.assertIn((3, 4), found)
 
         first = self.write_csv(self.root / "uni" / "a.csv", "x,y\n0,5\n")
-        second = self.write_csv(self.root / "uni" / "b.csv", "x,y\n0,6\n")
+        self.write_csv(self.root / "uni" / "b.csv", "x,y\n0,6\n")
         unified = self.export(
             [first.parent], self.root / "unified",
             layout="unified", format="xlsx", plot={"kind": "none"}, output_name="combined.xlsx",
@@ -313,7 +312,7 @@ class BatchCoreTests(unittest.TestCase):
 
     def test_corrupt_record_recovery_and_unsaved_success(self):
         first = self.write_csv(self.root / "rec" / "a.csv", "x,y\n0,1\n")
-        second = self.write_csv(self.root / "rec" / "b.csv", "x,y\n0,2\n")
+        self.write_csv(self.root / "rec" / "b.csv", "x,y\n0,2\n")
         output = self.root / "rec-out"
         done = self.export([first.parent], output, format="xlsx", plot={"kind": "none"})
         self.assertTrue(done["ok"], done)
@@ -1049,6 +1048,53 @@ class PortableBatchTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(list(output.glob("*.xlsx")), [])
         self.assertIn("Source changed", result["tasks"][0]["error"]["message"])
+
+    def test_atomic_json_retries_transient_windows_permission_errors_and_cleans_tmp(self):
+        from origin_bridge import batch as batch_mod
+        from origin_bridge import batch_config as config_mod
+
+        def make_win_permission_error(winerror: int) -> PermissionError:
+            exc = PermissionError(13, "transient lock")
+            exc.winerror = winerror
+            return exc
+
+        for module in (batch_mod, config_mod):
+            target = self.root / f"{module.__name__.split('.')[-1]}.json"
+            module._atomic_json(target, {"step": 1})
+            real_replace = os.replace
+            attempts = {"count": 0}
+
+            def flaky_replace(src, dst):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise make_win_permission_error(5)
+                if attempts["count"] == 2:
+                    raise make_win_permission_error(32)
+                return real_replace(src, dst)
+
+            with (
+                mock.patch.object(module.os, "name", "nt"),
+                mock.patch.object(module.os, "replace", side_effect=flaky_replace),
+                mock.patch.object(module.time, "sleep") as sleep_mock,
+            ):
+                module._atomic_json(target, {"step": 2})
+
+            self.assertGreaterEqual(attempts["count"], 4)
+            self.assertEqual(sleep_mock.call_count, 2)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"step": 2})
+            self.assertFalse(target.with_name(target.name + ".tmp").exists())
+
+            with (
+                mock.patch.object(module.os, "name", "nt"),
+                mock.patch.object(module.os, "replace", side_effect=lambda *_a, **_k: (_ for _ in ()).throw(make_win_permission_error(5))),
+                mock.patch.object(module.time, "sleep") as sleep_mock,
+            ):
+                with self.assertRaises(PermissionError):
+                    module._atomic_json(target, {"step": 3})
+
+            self.assertEqual(sleep_mock.call_count, 9)
+            self.assertFalse(target.with_name(target.name + ".tmp").exists())
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"step": 2})
 
     def digest(self, path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()

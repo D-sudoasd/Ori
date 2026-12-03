@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -1699,18 +1700,49 @@ def _read_record_file(path: Path) -> dict[str, Any] | None:
     return data
 
 
+_RETRYABLE_WINERRORS = frozenset({5, 32})
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    return os.name == "nt" and getattr(exc, "winerror", None) in _RETRYABLE_WINERRORS
+
+
+def _replace_with_retry(
+    source: Path,
+    destination: Path,
+    *,
+    max_attempts: int = 10,
+    base_delay: float = 0.005,
+) -> None:
+    for attempt in range(max_attempts):
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            if attempt + 1 >= max_attempts or not _is_retryable_replace_error(exc):
+                raise
+            time.sleep(min(base_delay * (2**attempt), 0.16))
+
+
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
     temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("wb") as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
     backup = Path(str(path) + ".bak")
-    if path.exists():
-        os.replace(path, backup)
-    os.replace(temporary, path)
+    try:
+        with temporary.open("wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            _replace_with_retry(path, backup)
+        _replace_with_retry(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _append_log(record_path: Path, event: Mapping[str, Any]) -> None:
