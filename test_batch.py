@@ -1096,6 +1096,105 @@ class PortableBatchTests(unittest.TestCase):
             self.assertFalse(target.with_name(target.name + ".tmp").exists())
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"step": 2})
 
+    def test_atomic_json_rolls_back_backup_when_phase_two_replace_fails(self):
+        from origin_bridge import batch as batch_mod
+        from origin_bridge import batch_config as config_mod
+
+        def make_win_permission_error(winerror: int) -> PermissionError:
+            exc = PermissionError(13, "locked")
+            exc.winerror = winerror
+            return exc
+
+        for module in (batch_mod, config_mod):
+            target = self.root / f"{module.__name__.split('.')[-1]}_rollback.json"
+            tmp = target.with_name(target.name + ".tmp")
+            bak = Path(str(target) + ".bak")
+            module._atomic_json(target, {"step": 1})
+            real_replace = os.replace
+
+            def fail_phase_two(src, dst, _tmp=tmp, _real=real_replace):
+                if Path(src) == _tmp:
+                    raise make_win_permission_error(5)
+                return _real(src, dst)
+
+            with (
+                mock.patch.object(module.os, "name", "nt"),
+                mock.patch.object(module.os, "replace", side_effect=fail_phase_two),
+                mock.patch.object(module.time, "sleep") as sleep_mock,
+            ):
+                with self.assertRaises(PermissionError):
+                    module._atomic_json(target, {"step": 2})
+
+            self.assertEqual(sleep_mock.call_count, 9)
+            self.assertFalse(tmp.exists())
+            self.assertTrue(target.exists())
+            self.assertFalse(bak.exists())
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"step": 1})
+
+            def fail_phase_two_and_rollback(src, dst, _tmp=tmp, _bak=bak, _real=real_replace):
+                if Path(src) in {_tmp, _bak}:
+                    raise make_win_permission_error(32)
+                return _real(src, dst)
+
+            with (
+                mock.patch.object(module.os, "name", "nt"),
+                mock.patch.object(module.os, "replace", side_effect=fail_phase_two_and_rollback),
+                mock.patch.object(module.time, "sleep") as sleep_mock,
+            ):
+                with self.assertRaises(PermissionError):
+                    module._atomic_json(target, {"step": 3})
+
+            self.assertEqual(sleep_mock.call_count, 18)
+            self.assertFalse(tmp.exists())
+            self.assertFalse(target.exists())
+            self.assertTrue(bak.exists())
+            self.assertEqual(json.loads(bak.read_text(encoding="utf-8")), {"step": 1})
+
+    def test_load_batch_config_falls_back_to_backup_and_preserves_error_when_both_fail(self):
+        folder = self.root / "cfg_fallback"
+        folder.mkdir()
+        record_path = folder / "batch-record.json"
+        record_path.write_text('{"schema_version":1,"kind":"ori-batch-record","tasks":{}}\n', encoding="utf-8")
+        source = folder / "a.csv"
+        source.write_text("x,y\n1,2\n", encoding="utf-8")
+        request = {
+            "inputs": [str(source.resolve())],
+            "record_path": str(record_path.resolve()),
+            "output_dir": str(folder.resolve()),
+            "plot": {"kind": "none"},
+        }
+        cfg_path = save_batch_config(
+            config_path_for(record_path),
+            name="v1",
+            record_path=record_path,
+            inputs=request["inputs"],
+            request=request,
+        )
+        save_batch_config(
+            cfg_path,
+            name="v2",
+            record_path=record_path,
+            inputs=request["inputs"],
+            request=request,
+        )
+        bak_path = Path(str(cfg_path) + ".bak")
+        self.assertTrue(bak_path.is_file())
+
+        cfg_path.unlink()
+        self.assertEqual(load_batch_config(cfg_path)["name"], "v1")
+
+        cfg_path.write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(load_batch_config(cfg_path)["name"], "v1")
+
+        bak_path.write_text("{corrupt-bak", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "无法读取批次配置"):
+            load_batch_config(cfg_path)
+
+        bak_path.unlink()
+        cfg_path.unlink()
+        with self.assertRaisesRegex(ValueError, "无法读取批次配置"):
+            load_batch_config(cfg_path)
+
     def digest(self, path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 

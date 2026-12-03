@@ -1729,6 +1729,7 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
     raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
     temporary = path.with_name(path.name + ".tmp")
     backup = Path(str(path) + ".bak")
+    moved_to_backup = False
     try:
         with temporary.open("wb") as stream:
             stream.write(raw)
@@ -1736,12 +1737,18 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
             os.fsync(stream.fileno())
         if path.exists():
             _replace_with_retry(path, backup)
+            moved_to_backup = True
         _replace_with_retry(temporary, path)
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
+        if moved_to_backup and not path.exists() and backup.exists():
+            try:
+                _replace_with_retry(backup, path)
+            except OSError:
+                pass
         raise
 
 

@@ -87,9 +87,7 @@ def save_batch_config(
     return target
 
 
-def load_batch_config(path: str | Path) -> dict[str, Any]:
-    """Load a batch config. A core record without this file is not enough."""
-    source = Path(path).expanduser()
+def _parse_batch_config(source: Path, *, rebase_path: Path) -> dict[str, Any]:
     try:
         data = json.loads(source.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -105,7 +103,7 @@ def load_batch_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("批次配置缺少 request、inputs 或 record_path。")
     if any(not isinstance(item, str) or not item for item in inputs):
         raise ValueError("批次配置的输入路径无效。")
-    _rebase_moved_config(data, source)
+    _rebase_moved_config(data, rebase_path)
     request = data["request"]
     inputs = data["inputs"]
     record_path = data["record_path"]
@@ -119,10 +117,25 @@ def load_batch_config(path: str | Path) -> dict[str, Any]:
     return data
 
 
+def load_batch_config(path: str | Path) -> dict[str, Any]:
+    """Load a batch config. A core record without this file is not enough."""
+    source = Path(path).expanduser()
+    backup = Path(str(source) + ".bak")
+    try:
+        return _parse_batch_config(source, rebase_path=source)
+    except ValueError:
+        if backup.is_file():
+            try:
+                return _parse_batch_config(backup, rebase_path=source)
+            except ValueError:
+                pass
+        raise
+
+
 def find_config_for_record(record_path: str | Path) -> Path | None:
     """Find the config that names this record. A name inside the file is the user label."""
     candidate = config_path_for(record_path)
-    if not candidate.is_file():
+    if not candidate.is_file() and not Path(str(candidate) + ".bak").is_file():
         return None
     try:
         data = load_batch_config(candidate)
@@ -267,6 +280,7 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
     raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
     temporary = path.with_name(path.name + ".tmp")
     backup = Path(str(path) + ".bak")
+    moved_to_backup = False
     try:
         with temporary.open("wb") as stream:
             stream.write(raw)
@@ -274,10 +288,16 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
             os.fsync(stream.fileno())
         if path.exists():
             _replace_with_retry(path, backup)
+            moved_to_backup = True
         _replace_with_retry(temporary, path)
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
+        if moved_to_backup and not path.exists() and backup.exists():
+            try:
+                _replace_with_retry(backup, path)
+            except OSError:
+                pass
         raise
