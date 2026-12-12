@@ -299,6 +299,7 @@ class GenericGuiContractTests(unittest.TestCase):
             except tk.TclError as exc:
                 self.skipTest(f"Tk display is unavailable: {exc}")
             process = None
+            heartbeat_id = None
             try:
                 app.root.withdraw()
                 _use_unified(app)
@@ -344,9 +345,11 @@ class GenericGuiContractTests(unittest.TestCase):
                 ticks = []
 
                 def heartbeat():
+                    nonlocal heartbeat_id
+                    heartbeat_id = None
                     ticks.append(time.monotonic())
                     if app._busy:
-                        app.root.after(10, heartbeat)
+                        heartbeat_id = app.root.after(10, heartbeat)
 
                 with (
                     mock.patch.object(gui.filedialog, "asksaveasfilename", return_value=str(output)),
@@ -354,7 +357,7 @@ class GenericGuiContractTests(unittest.TestCase):
                     mock.patch.object(gui.messagebox, "showerror") as showerror,
                     mock.patch.object(gui.messagebox, "showwarning"),
                 ):
-                    app.root.after(10, heartbeat)
+                    heartbeat_id = app.root.after(10, heartbeat)
                     app.export_data()
                     self.assertTrue(app._busy)
                     deadline = time.monotonic() + 45
@@ -376,6 +379,8 @@ class GenericGuiContractTests(unittest.TestCase):
                 finally:
                     workbook.close()
             finally:
+                if heartbeat_id is not None:
+                    app.root.after_cancel(heartbeat_id)
                 process = app._import_process
                 if process is not None and process.is_alive():
                     process.terminate()
@@ -915,7 +920,13 @@ def _release_links(path: Path) -> None:
 
 
 def _make_junction(link: Path, target: Path) -> None:
-    proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    # cmd's built-ins can emit the OEM code page even in Python UTF-8 mode.
+    proc = subprocess.run(
+        ["cmd", "/d", "/u", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        encoding="utf-16-le",
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
     if proc.returncode != 0:
         raise AssertionError((proc.stderr or proc.stdout or "mklink /J failed").strip())
 

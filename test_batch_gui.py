@@ -323,12 +323,14 @@ class RealTkBatchTests(unittest.TestCase):
                 captured = {}
                 out = Path(raw) / "out"
                 with (
+                    mock.patch("spectra_to_origin.origin_process_running", return_value=False) as probe,
                     mock.patch.object(app, "_start_batch_process", lambda request: captured.setdefault("request", request)),
                     mock.patch.object(gui.filedialog, "askdirectory", return_value=str(out)),
                     mock.patch.object(gui.messagebox, "showerror") as showerror,
                 ):
                     app.batch_kind_var.set("none")
                     app.export_button.invoke()
+                    probe.assert_called_once_with()
                     showerror.assert_not_called()
                 self.assertEqual(len(captured["request"]["inputs"]), 1000)
                 self.assertEqual(captured["request"]["plot"]["y"], "auto")
@@ -370,6 +372,7 @@ class RealTkBatchTests(unittest.TestCase):
         from origin_bridge import gui
 
         app = self._app()
+        heartbeat_id = None
         try:
             messages = []
             for index in range(400):
@@ -406,12 +409,14 @@ class RealTkBatchTests(unittest.TestCase):
             samples = []
 
             def heartbeat():
+                nonlocal heartbeat_id
+                heartbeat_id = None
                 samples.append((time.monotonic(), len(app.task_tree.get_children())))
                 if not pipe.messages and process.alive:
                     process.alive = False
                     process.exitcode = 0
                 if app._busy:
-                    app.root.after(10, heartbeat)
+                    heartbeat_id = app.root.after(10, heartbeat)
 
             app._import_recv = pipe
             app._import_process = process
@@ -423,7 +428,7 @@ class RealTkBatchTests(unittest.TestCase):
             app._set_busy(True)
             self.assertEqual(str(app.stop_button.cget("state")), "normal")
             with mock.patch.object(gui.messagebox, "showinfo"), mock.patch.object(gui.messagebox, "showerror"):
-                app.root.after(10, heartbeat)
+                heartbeat_id = app.root.after(10, heartbeat)
                 app._poll_import()
                 app.stop_later_tasks()
                 self.assertTrue(cancel.flag)
@@ -489,6 +494,8 @@ class RealTkBatchTests(unittest.TestCase):
             self.assertEqual(str(app.export_button.cget("state")), "normal")
             self.assertFalse(process.terminated)
         finally:
+            if heartbeat_id is not None:
+                app.root.after_cancel(heartbeat_id)
             _shutdown(app)
 
     def test_destroy_requests_cancel_before_the_pipe_closes(self):
@@ -740,6 +747,38 @@ class RealTkBatchTests(unittest.TestCase):
                 _shutdown(app)
 
 
+    def test_opju_batch_rejects_occupied_or_unreadable_origin_before_choosing_output(self):
+        from origin_bridge import gui
+
+        with tempfile.TemporaryDirectory() as raw:
+            source = Path(raw) / "scan.csv"
+            source.write_text("q,I\n1,2\n", encoding="utf-8")
+            app = self._app()
+            try:
+                app._add_paths([source])
+                _pump(app, 20)
+                app.format_var.set("opju")
+                app._format_changed()
+                with (
+                    mock.patch("spectra_to_origin.origin_process_running", side_effect=[True, OSError("unavailable")]) as probe,
+                    mock.patch.object(gui.messagebox, "showwarning") as warning,
+                    mock.patch.object(gui.messagebox, "showerror") as error,
+                    mock.patch.object(gui.filedialog, "askdirectory", return_value="") as choose,
+                    mock.patch.object(app, "_start_batch_process") as start,
+                ):
+                    app.export_button.invoke()
+                    warning.assert_called_once()
+                    error.assert_not_called()
+                    app.export_button.invoke()
+                    self.assertEqual(probe.call_count, 2)
+                    error.assert_called_once()
+                    self.assertIn("unavailable", error.call_args.args[1])
+                    choose.assert_not_called()
+                    start.assert_not_called()
+                    self.assertFalse(app._busy)
+            finally:
+                _shutdown(app)
+
     def test_controls_are_inside_the_client_and_buttons_run_their_commands(self):
         from origin_bridge import gui
 
@@ -789,11 +828,13 @@ class RealTkBatchTests(unittest.TestCase):
                 app._set_busy(False)
                 captured = {}
                 with (
+                    mock.patch("spectra_to_origin.origin_process_running", return_value=False) as probe,
                     mock.patch.object(app, "_start_batch_process", lambda request: captured.setdefault("request", request)),
                     mock.patch.object(gui.filedialog, "askdirectory", return_value=str(out)) as ask,
                     mock.patch.object(gui.messagebox, "showerror"),
                 ):
                     app.export_button.invoke()
+                    probe.assert_called_once_with()
                     ask.assert_called()
                 self.assertIn("record_path", captured["request"])
                 self.assertTrue(str(captured["request"]["record_path"]).startswith(str(out.resolve())))
